@@ -29,6 +29,12 @@ public class TestWebApplicationFactory : WebApplicationFactory<Program>
     {
         builder.UseEnvironment("Development");
 
+        // CI 环境不会先构建前端，wwwroot/index.html 可能不存在；使用隔离的临时 WebRoot 确保静态资源路由测试与本地一致
+        var webRoot = Path.Combine(DataDirectory, "wwwroot");
+        Directory.CreateDirectory(webRoot);
+        File.WriteAllText(Path.Combine(webRoot, "index.html"), "<!doctype html><html><body>DockerPanel Test</body></html>");
+        builder.UseWebRoot(webRoot);
+
         // host 级配置（优先级高于 appsettings.json），确保每个测试类使用独立数据库
         var dbPath = Path.Combine(DataDirectory, "test.db");
         builder.UseSetting("TinyDb:Path", dbPath);

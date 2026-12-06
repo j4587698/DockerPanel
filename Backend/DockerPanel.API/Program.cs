@@ -509,23 +509,6 @@ app.Use(async (context, next) =>
     await next();
 });
 
-// 服务前端静态资源。Vite 生成的 /assets/* 文件名带 hash，可安全长期缓存；其它静态文件不缓存。
-app.UseStaticFiles(new StaticFileOptions
-{
-    OnPrepareResponse = context =>
-    {
-        var headers = context.Context.Response.Headers;
-        if (context.Context.Request.Path.StartsWithSegments("/assets"))
-        {
-            headers.CacheControl = "public,max-age=31536000,immutable";
-        }
-        else
-        {
-            headers.CacheControl = "no-cache";
-        }
-    }
-});
-
 // 动态内容绝不能被缓存。
 // 之前这些路径的响应不带任何 Cache-Control，CDN（已实测腾讯云 EdgeOne 返回 eo-cache-status: HIT，
 // age 超过 11 小时）会按启发式规则缓存并长期回放，表现为容器列表停留在旧快照，
@@ -562,10 +545,15 @@ app.Use(async (context, next) =>
     {
         context.Response.OnStarting(() =>
         {
-            var headers = context.Response.Headers;
-            headers.CacheControl = "no-store, no-cache, must-revalidate, max-age=0";
-            headers.Pragma = "no-cache";
-            headers.Expires = "0";
+            // YARP 反向代理请求的缓存策略由上游容器自行决定，面板不强行覆盖
+            var isYarp = context.GetEndpoint()?.Metadata?.GetMetadata<Yarp.ReverseProxy.Model.RouteModel>() != null;
+            if (!isYarp)
+            {
+                var headers = context.Response.Headers;
+                headers.CacheControl = "no-store, no-cache, must-revalidate, max-age=0";
+                headers.Pragma = "no-cache";
+                headers.Expires = "0";
+            }
             return Task.CompletedTask;
         });
     }
@@ -588,11 +576,34 @@ app.Use(async (context, next) =>
 // 使用多语言本地化中间件
 app.UseLocalization();
 
-// 使用CORS
-app.UseCors();
-
 // 使用路由
 app.UseRouting();
+
+// 仅对面板自身路由提供前端静态资源与 CORS，跳过 YARP 反向代理路由：
+// 1) 避免反代域名访问 /index.html 等路径时误命中面板自身的 wwwroot 文件；
+// 2) 让被反代的上游服务自行处理跨域与 OPTIONS 预检。
+app.UseWhen(
+    context => context.GetEndpoint()?.Metadata?.GetMetadata<Yarp.ReverseProxy.Model.RouteModel>() == null,
+    branch =>
+    {
+        // 服务前端静态资源。Vite 生成的 /assets/* 文件名带 hash，可安全长期缓存；其它静态文件不缓存。
+        branch.UseStaticFiles(new StaticFileOptions
+        {
+            OnPrepareResponse = context =>
+            {
+                var headers = context.Context.Response.Headers;
+                if (context.Context.Request.Path.StartsWithSegments("/assets"))
+                {
+                    headers.CacheControl = "public,max-age=31536000,immutable";
+                }
+                else
+                {
+                    headers.CacheControl = "no-cache";
+                }
+            }
+        });
+        branch.UseCors();
+    });
 
 // 启用速率限制 (在 UseRouting 之后，UseAuthentication 之前)
 app.UseRateLimiter();

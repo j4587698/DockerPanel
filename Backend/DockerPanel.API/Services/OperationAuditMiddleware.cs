@@ -25,7 +25,10 @@ public static class OperationAuditMiddleware
     {
         return app.Use(async (context, next) =>
         {
-            if (!ShouldAudit(context.Request))
+            // YARP 反向代理转发的业务请求不属于面板自身操作，不写入面板审计日志
+            var endpoint = context.GetEndpoint();
+            var isYarp = endpoint?.Metadata?.GetMetadata<Yarp.ReverseProxy.Model.RouteModel>() != null;
+            if (isYarp || !ShouldAudit(context.Request))
             {
                 await next();
                 return;

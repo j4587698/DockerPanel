@@ -638,7 +638,7 @@
             </el-alert>
             
             <el-form-item :label="t('createContainer.enableDomainAccess')">
-              <el-switch v-model="isWebApp" :disabled="disableNetwork || useHostNetwork" />
+              <el-switch v-model="isWebApp" :disabled="disableNetwork" />
             </el-form-item>
             <template v-if="isWebApp">
               <el-row :gutter="20">
@@ -1009,6 +1009,7 @@ const useHostNetwork = ref(false)
 const handleDisableNetworkChange = (val: boolean) => {
   if (val) {
     useHostNetwork.value = false
+    isWebApp.value = false
   }
 }
 
@@ -1127,14 +1128,17 @@ const populateFormFromContainer = (container: any) => {
   form.workingDir = container.workingDir || ''
   form.user = container.user || ''
   
+  const hc = container.hostConfig || {}
+  const res = container.resources || {}
+
   // 开关选项
   form.tty = container.tty || false
   form.stdinOpen = container.openStdin || false
-  form.privileged = container.hostConfig?.Privileged || false
-  form.autoRemove = container.hostConfig?.AutoRemove || false
-  form.readOnlyRootfs = container.hostConfig?.ReadonlyRootfs || false
-  form.hostPid = container.hostConfig?.PidMode === 'host'
-  form.init = container.hostConfig?.Init || false
+  form.privileged = Boolean(hc.privileged ?? hc.Privileged)
+  form.autoRemove = Boolean(hc.autoRemove ?? hc.AutoRemove)
+  form.readOnlyRootfs = Boolean(hc.readOnlyRootfs ?? hc.ReadOnlyRootfs ?? hc.ReadonlyRootfs)
+  form.hostPid = (hc.pidMode ?? hc.PidMode) === 'host'
+  form.init = Boolean(hc.init ?? hc.Init)
   
   // 命令
   if (container.entrypoint && Array.isArray(container.entrypoint)) {
@@ -1202,39 +1206,49 @@ const populateFormFromContainer = (container: any) => {
   }
   
   // 网络模式
-  const networkMode = container.hostConfig?.NetworkMode || 'bridge'
-  if (networkMode === 'none') {
-    disableNetwork.value = true
-  } else if (networkMode === 'host') {
-    useHostNetwork.value = true
-  }
+  const networkMode = hc.networkMode ?? hc.NetworkMode ?? 'bridge'
+  disableNetwork.value = networkMode === 'none'
+  useHostNetwork.value = networkMode === 'host'
   
-  // 资源限制
-  if (container.hostConfig) {
-    form.resources.memoryLimit = container.hostConfig.Memory ? String(Math.round(container.hostConfig.Memory / 1024 / 1024)) : ''
-    form.resources.memorySwap = container.hostConfig.MemorySwap ? String(Math.round(container.hostConfig.MemorySwap / 1024 / 1024)) : ''
-    form.resources.cpuQuota = container.hostConfig.CpuQuota ? container.hostConfig.CpuQuota / 100000 : 0
-    form.resources.cpusetCpus = container.hostConfig.CpusetCpus || ''
-    form.resources.cpuShares = container.hostConfig.CpuShares || 0
-  }
+  // 资源限制（后端序列化为 container.resources，兼容旧结构回退读取 hostConfig）
+  const memBytes = Number(res.memoryLimit ?? hc.memory ?? hc.Memory ?? 0)
+  const memSwapBytes = Number(res.memorySwap ?? hc.memorySwap ?? hc.MemorySwap ?? 0)
+  const memResBytes = Number(res.memoryReservation ?? hc.memoryReservation ?? hc.MemoryReservation ?? 0)
+  const cpuQuotaVal = Number(res.cpuQuota ?? hc.cpuQuota ?? hc.CpuQuota ?? 0)
+  const cpuSharesVal = Number(res.cpuShares ?? hc.cpuShares ?? hc.CpuShares ?? 0)
+  const cpusetCpusVal = res.cpusetCpus ?? hc.cpusetCpus ?? hc.CpusetCpus ?? ''
+  const pidsLimitVal = res.pidsLimit ?? hc.pidsLimit ?? hc.PidsLimit ?? null
+
+  form.resources.memoryLimit = memBytes > 0 ? String(Math.round(memBytes / 1024 / 1024)) : ''
+  form.resources.memorySwap = memSwapBytes === -1 ? '-1' : (memSwapBytes > 0 ? String(Math.round(memSwapBytes / 1024 / 1024)) : '')
+  form.resources.memoryReservation = memResBytes > 0 ? String(Math.round(memResBytes / 1024 / 1024)) : ''
+  form.resources.cpuQuota = cpuQuotaVal > 0 ? cpuQuotaVal / 100000 : 0
+  form.resources.cpusetCpus = cpusetCpusVal
+  form.resources.cpuShares = cpuSharesVal > 0 ? cpuSharesVal : 0
+  form.resources.pidsLimit = pidsLimitVal && Number(pidsLimitVal) > 0 ? Number(pidsLimitVal) : null
   
   // Capabilities
-  if (container.hostConfig?.CapAdd) {
-    form.capAdd = container.hostConfig.CapAdd
+  const capAdd = hc.capAdd ?? hc.CapAdd
+  if (Array.isArray(capAdd)) {
+    form.capAdd = [...capAdd]
   }
-  if (container.hostConfig?.CapDrop) {
-    form.capDrop = container.hostConfig.CapDrop
+  const capDrop = hc.capDrop ?? hc.CapDrop
+  if (Array.isArray(capDrop)) {
+    form.capDrop = [...capDrop]
   }
   
-  // DNS
-  if (container.hostConfig?.Dns && container.hostConfig.Dns.length > 0) {
-    form.dns = container.hostConfig.Dns.join(', ')
+  // DNS & ExtraHosts
+  const dns = hc.dns ?? hc.Dns
+  if (Array.isArray(dns) && dns.length > 0) {
+    form.dns = dns.join(', ')
   }
-  if (container.hostConfig?.DnsSearch && container.hostConfig.DnsSearch.length > 0) {
-    form.dnsSearch = container.hostConfig.DnsSearch.join(', ')
+  const dnsSearch = hc.dnsSearch ?? hc.DnsSearch
+  if (Array.isArray(dnsSearch) && dnsSearch.length > 0) {
+    form.dnsSearch = dnsSearch.join(', ')
   }
-  if (container.hostConfig?.ExtraHosts && container.hostConfig.ExtraHosts.length > 0) {
-    form.extraHosts = container.hostConfig.ExtraHosts.join(', ')
+  const extraHosts = hc.extraHosts ?? hc.ExtraHosts
+  if (Array.isArray(extraHosts) && extraHosts.length > 0) {
+    form.extraHosts = extraHosts.join(', ')
   }
 }
 
@@ -1322,7 +1336,8 @@ const handleSubmit = async () => {
       name: form.name,
       image: form.image,
       connectionId,
-      hostname: form.hostname || form.name,
+      // host 网络模式不允许自定义 hostname，否则 Docker 会报 conflicting options
+      hostname: useHostNetwork.value ? undefined : (form.hostname || form.name),
       workingDir: form.workingDir || undefined,
       user: form.user || undefined,
       tty: form.tty,
@@ -1388,7 +1403,7 @@ const handleSubmit = async () => {
         startInterval: form.healthCheck.startInterval
       } : undefined,
 
-      network: primaryNetName ? {
+      network: (!disableNetwork.value && !useHostNetwork.value && primaryNetName) ? {
           networkId: primaryNetName,
           ipAddress: form.network.configs[primaryNetId]?.ipAddress || undefined,
           aliases: aliasList,
@@ -1406,12 +1421,14 @@ const handleSubmit = async () => {
         pathPrefix: form.domainMapping.pathPrefix
       } : undefined,
 
-      ports: formArrays.ports.filter(p => p.containerPort).map(p => ({
-        hostPort: p.hostPort.toString(),
-        containerPort: p.containerPort.toString(),
-        protocol: p.protocol,
-        hostIp: p.hostIp || undefined
-      })),
+      ports: (!disableNetwork.value && !useHostNetwork.value)
+        ? formArrays.ports.filter(p => p.containerPort).map(p => ({
+            hostPort: p.hostPort.toString(),
+            containerPort: p.containerPort.toString(),
+            protocol: p.protocol,
+            hostIp: p.hostIp || undefined
+          }))
+        : [],
 
       volumes: formArrays.volumes.filter(v => v.containerPath).map(v => ({
         hostPath: v.type === 'volume' ? v.volumeName : v.hostPath,

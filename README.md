@@ -64,6 +64,7 @@ DockerPanel 以**单一镜像**发布，无需额外配置外部数据库。
 docker run -d \
   --name dockerpanel \
   --restart unless-stopped \
+  --add-host=host.docker.internal:host-gateway \
   -p 80:80 \
   -p 443:443 \
   -e ASPNETCORE_ENVIRONMENT=Production \
@@ -82,6 +83,7 @@ docker run -d \
 docker run -d \
   --name dockerpanel \
   --restart unless-stopped \
+  --add-host=host.docker.internal:host-gateway \
   -p 8080:80 \
   -p 8443:443 \
   -e ASPNETCORE_ENVIRONMENT=Production \
@@ -198,6 +200,7 @@ DOCKERPANEL_HTTP_HOST_PORT=8080 DOCKERPANEL_HTTPS_HOST_PORT=8443 docker compose 
 docker run -d \
   --name dockerpanel \
   --restart unless-stopped \
+  --add-host=host.docker.internal:host-gateway \
   -p 80:80 -p 443:443 \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /proc:/host/proc:ro \

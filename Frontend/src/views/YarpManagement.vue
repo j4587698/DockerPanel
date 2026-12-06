@@ -149,8 +149,8 @@
                 <el-option v-for="c in containers" :key="c.id" :label="c.name" :value="c.id">
                   <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
                     <span>{{ c.name }}</span>
-                    <span v-if="isContainerInPanelNetwork(c)" style="font-size: 11px; color: #10b981;">dockerpanel-network</span>
-                    <span v-else-if="c.hostConfig?.networkMode === 'host'" style="font-size: 11px; color: #3b82f6;">host</span>
+                    <span v-if="isHostNetworkContainer(c)" style="font-size: 11px; color: #3b82f6;">host</span>
+                    <span v-else-if="isContainerInPanelNetwork(c)" style="font-size: 11px; color: #10b981;">dockerpanel-network</span>
                     <span v-else style="font-size: 11px; color: #f59e0b;">{{ Object.keys(c.networkSettings?.networks || {})[0] || 'bridge' }}</span>
                   </div>
                 </el-option>
@@ -300,9 +300,16 @@ const activeMappings = computed(() => mappings.value.filter(m => m.enabled).leng
 const isEditing = computed(() => Boolean(editingMappingId.value))
 const dialogTitle = computed(() => isEditing.value ? t('proxy.yarpManagement.editDialogTitle') : t('proxy.yarpManagement.createDialogTitle'))
 
+const isHostNetworkContainer = (c: any): boolean => {
+  if (!c) return false
+  const mode = String(c.hostConfig?.networkMode ?? c.hostConfig?.NetworkMode ?? '').toLowerCase()
+  if (mode === 'host') return true
+  const networks = c.networkSettings?.networks
+  return Boolean(networks && Object.keys(networks).length === 1 && 'host' in networks)
+}
+
 const isContainerInPanelNetwork = (c: any): boolean => {
   if (!c) return false
-  if (c.hostConfig?.networkMode === 'host') return true
   const networks = c.networkSettings?.networks
   if (!networks) return false
   return 'dockerpanel-network' in networks || Object.keys(networks).some(k => k.includes('dockerpanel'))
@@ -315,7 +322,7 @@ const selectedContainer = computed(() => {
 
 const selectedContainerInNetwork = computed(() => {
   if (!selectedContainer.value) return true
-  return isContainerInPanelNetwork(selectedContainer.value)
+  return isHostNetworkContainer(selectedContainer.value) || isContainerInPanelNetwork(selectedContainer.value)
 })
 
 const filteredMappings = computed(() => {
@@ -396,7 +403,7 @@ const handleSubmit = async () => {
   const isCustom = form.value.containerId === '__custom__'
   const container = !isHost && !isCustom ? containers.value.find(c => c.id === form.value.containerId) : undefined
 
-  if (container && !isContainerInPanelNetwork(container)) {
+  if (container && !isHostNetworkContainer(container) && !isContainerInPanelNetwork(container)) {
     try {
       await ElMessageBox.confirm(
         t('proxy.yarpManagement.joinNetworkConfirmMsg', { name: container.name || container.id.substring(0, 12) }),
@@ -451,7 +458,10 @@ const handleSubmit = async () => {
     } else {
       if (!container) return
       containerName = container.name
-      destinationAddr = `${container.name}:${form.value.containerPort}`
+      // host 网络容器不在 dockerpanel-network 中，无法通过容器名 DNS 访问，必须通过宿主机网关访问
+      destinationAddr = isHostNetworkContainer(container)
+        ? `host.docker.internal:${form.value.containerPort}`
+        : `${container.name}:${form.value.containerPort}`
     }
 
     const payload = {

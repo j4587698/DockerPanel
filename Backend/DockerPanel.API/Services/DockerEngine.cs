@@ -716,18 +716,22 @@ public class DockerEngine : IContainerEngine, IDisposable
         // 确定网络模式字符串
         // networkMode 已经是确定的网络名（host/none/具体网络名），直接使用
         var hostNetworkMode = networkMode;
+        var isHostNetwork = string.Equals(hostNetworkMode, "host", StringComparison.OrdinalIgnoreCase);
+        var isNoneNetwork = string.Equals(hostNetworkMode, "none", StringComparison.OrdinalIgnoreCase);
+        var isIsolatedOrHostNetwork = isHostNetwork || isNoneNetwork;
 
         var parameters = new CreateContainerParameters {
             Name = containerName,
             Image = request.Image!,
-            Hostname = request.Hostname!,
+            // Docker 禁止 host 网络模式设置自定义 Hostname，否则会直接报错 conflicting options
+            Hostname = isHostNetwork ? null! : request.Hostname!,
             User = request.User!,
             Tty = request.Tty,
             OpenStdin = request.Interactive,
             StopSignal = request.StopSignal!,
             StopTimeout = request.StopTimeout.HasValue ? TimeSpan.FromSeconds(request.StopTimeout.Value) : null,
             Env = envVars.Count > 0 ? envVars : null!,
-            ExposedPorts = exposedPorts.Count > 0 ? exposedPorts : null!,
+            ExposedPorts = !isIsolatedOrHostNetwork && exposedPorts.Count > 0 ? exposedPorts : null!,
             Cmd = request.Command?.Count > 0 ? request.Command : null!,
             Entrypoint = request.Entrypoint?.Count > 0 ? request.Entrypoint : null!,
             Healthcheck = healthConfig!,
@@ -759,7 +763,7 @@ public class DockerEngine : IContainerEngine, IDisposable
                     },
                     MaximumRetryCount = request.RestartPolicy?.MaximumRetryCount ?? 0
                 },
-                PortBindings = portBindings.Count > 0 ? portBindings : null!,
+                PortBindings = !isIsolatedOrHostNetwork && portBindings.Count > 0 ? portBindings : null!,
                 Binds = volumeBindings.Count > 0 ? volumeBindings : null!,
                 NetworkMode = hostNetworkMode,
                 LogConfig = logConfigDict != null ? new Docker.DotNet.Models.LogConfig
@@ -830,16 +834,16 @@ public class DockerEngine : IContainerEngine, IDisposable
         var res = await client.Containers.CreateContainerAsync(parameters);
         _logger.LogInformation("容器创建成功: {Id}", res.ID);
 
-        // 连接到额外的网络。
+        // 连接到额外的网络（host/none 模式无法加入任何桥接网络，直接跳过）。
         // AdditionalEndpoints 带别名与静态 IP，优先使用；AdditionalNetworks 只有网络名，用于兼容既有前端请求。
         var extraEndpoints = new List<Models.NetworkEndpointConfig>();
-        if (request.Network?.AdditionalEndpoints != null)
+        if (!isIsolatedOrHostNetwork && request.Network?.AdditionalEndpoints != null)
         {
             extraEndpoints.AddRange(request.Network.AdditionalEndpoints
                 .Where(e => !string.IsNullOrWhiteSpace(e.NetworkName)));
         }
 
-        if (request.Network?.AdditionalNetworks != null)
+        if (!isIsolatedOrHostNetwork && request.Network?.AdditionalNetworks != null)
         {
             foreach (var networkName in request.Network.AdditionalNetworks.Where(n => !string.IsNullOrWhiteSpace(n)))
             {

@@ -101,4 +101,78 @@ public sealed class ProxyEndpointsTests : IClassFixture<TestWebApplicationFactor
         var response = await _factory.CreateClient().GetAsync("/api/proxy/config");
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
+
+    [Theory]
+    [InlineData("livekit:7880", 7880, "/livekit", "livekit", "host.docker.internal:7880")]
+    [InlineData("LiveKit:7880", 7880, "livekit", null, "host.docker.internal:7880")]
+    [InlineData("", 7880, "livekit", null, "host.docker.internal:7880")]
+    [InlineData("host.docker.internal:7880", 7880, "livekit", null, "host.docker.internal:7880")]
+    [InlineData("192.168.1.20:7880", 7880, "livekit", null, "192.168.1.20:7880")]
+    public void NormalizeHostNetworkDestinationAddress_RewritesContainerNameToHostGateway(
+        string destination,
+        int port,
+        string? containerName,
+        string? mappingContainerName,
+        string expected)
+    {
+        var actual = DockerPanel.API.Endpoints.ProxyEndpoints.NormalizeHostNetworkDestinationAddress(
+            destination,
+            port,
+            containerName,
+            mappingContainerName);
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public async Task UpdateMapping_ClearingContainerId_SwitchesToHostTarget_AndToggleKeepsIt()
+    {
+        var api = await CreateAuthorizedClientAsync();
+        var mappingId = System.Guid.NewGuid().ToString("N");
+        var domain = $"switch-{mappingId[..8]}.example.com";
+
+        try
+        {
+            var createResp = await api.PostJsonAsync(
+                "/api/proxy/mappings",
+                $$"""{"id":"{{mappingId}}","domain":"{{domain}}","containerId":"old-container-id","containerName":"old-app","destinationAddress":"old-app:8080","containerPort":8080,"protocol":"http","enabled":true}""");
+            Assert.Equal(HttpStatusCode.OK, createResp.StatusCode);
+
+            // 1. 仅切换启用状态（不传 containerId）应保留原 containerId
+            var toggleResp = await api.PutJsonAsync(
+                $"/api/proxy/mappings/{mappingId}",
+                """{"enabled":false}""");
+            Assert.Equal(HttpStatusCode.OK, toggleResp.StatusCode);
+
+            var afterToggleJson = await (await api.GetAsync("/api/proxy/mappings")).Content.ReadAsStringAsync();
+            using (var doc = System.Text.Json.JsonDocument.Parse(afterToggleJson))
+            {
+                var item = System.Linq.Enumerable.First(
+                    doc.RootElement.EnumerateArray(),
+                    e => e.GetProperty("id").GetString() == mappingId);
+                Assert.Equal("old-container-id", item.GetProperty("containerId").GetString());
+                Assert.False(item.GetProperty("enabled").GetBoolean());
+            }
+
+            // 2. 编辑切换到本机目标（显式传 containerId: ""）必须清空原 containerId
+            var switchResp = await api.PutJsonAsync(
+                $"/api/proxy/mappings/{mappingId}",
+                """{"containerId":"","containerName":"宿主机","destinationAddress":"host.docker.internal:7880","containerPort":7880,"enabled":true}""");
+            Assert.Equal(HttpStatusCode.OK, switchResp.StatusCode);
+
+            var afterSwitchJson = await (await api.GetAsync("/api/proxy/mappings")).Content.ReadAsStringAsync();
+            using (var doc = System.Text.Json.JsonDocument.Parse(afterSwitchJson))
+            {
+                var item = System.Linq.Enumerable.First(
+                    doc.RootElement.EnumerateArray(),
+                    e => e.GetProperty("id").GetString() == mappingId);
+                Assert.Equal(string.Empty, item.GetProperty("containerId").GetString());
+                Assert.Equal("host.docker.internal:7880", item.GetProperty("destinationAddress").GetString());
+            }
+        }
+        finally
+        {
+            await api.DeleteAsync($"/api/proxy/mappings/{mappingId}");
+        }
+    }
 }

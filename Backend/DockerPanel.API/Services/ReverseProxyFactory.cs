@@ -708,17 +708,23 @@ public class ReverseProxyFactory : IReverseProxyFactory, IProxyConfigProvider, I
         _routes.Clear();
         _clusters.Clear();
 
-        // 按域名分组，支持同域名多容器负载均衡
+        // 按域名 + 路径前缀分组，支持同域名多路径及同域名多容器负载均衡（仅包含已启用的映射）
         var domainGroups = _domainMappings.Values
-            .Where(m => !string.IsNullOrWhiteSpace(m.DestinationAddress))
-            .GroupBy(m => $"{m.Domain}|{m.PathPrefix ?? "/"}");
+            .Where(m => m.Enabled && !string.IsNullOrWhiteSpace(m.Domain) && !string.IsNullOrWhiteSpace(m.DestinationAddress))
+            .GroupBy(m =>
+            {
+                var normPath = string.IsNullOrWhiteSpace(m.PathPrefix) ? "/" : m.PathPrefix.Trim();
+                if (!normPath.StartsWith('/')) normPath = "/" + normPath;
+                return $"{m.Domain.Trim().ToLowerInvariant()}|{normPath}";
+            });
 
         foreach (var group in domainGroups)
         {
             var mappings = group.ToList();
             var firstMapping = mappings[0];
-            var domain = firstMapping.Domain;
-            var pathPrefix = firstMapping.PathPrefix ?? "/";
+            var domain = firstMapping.Domain.Trim();
+            var pathPrefix = string.IsNullOrWhiteSpace(firstMapping.PathPrefix) ? "/" : firstMapping.PathPrefix.Trim();
+            if (!pathPrefix.StartsWith('/')) pathPrefix = "/" + pathPrefix;
 
             // 确保协议有效，默认为 http
             var protocol = string.IsNullOrWhiteSpace(firstMapping.Protocol) ? "http" : firstMapping.Protocol.ToLowerInvariant();
@@ -727,17 +733,31 @@ public class ReverseProxyFactory : IReverseProxyFactory, IProxyConfigProvider, I
                 protocol = "http";
             }
 
-            // 生成集群 ID：基于域名而非容器 ID，这样同域名可以共享集群
-            var clusterId = $"cluster-{domain.Replace(".", "-").Replace(":", "-")}";
+            // 生成集群与路由 ID：基于域名 + 路径前缀，避免同域名多路径互相覆盖
+            var sanitizedDomain = domain.Replace(".", "-").Replace(":", "-");
+            var pathSlug = pathPrefix == "/"
+                ? string.Empty
+                : "-" + string.Concat(pathPrefix.Trim('/').Select(ch => char.IsLetterOrDigit(ch) ? ch : '-')).Trim('-');
+            var idSuffix = $"{sanitizedDomain}{pathSlug}";
+            var clusterId = $"cluster-{idSuffix}";
+            var routeId = $"route-{idSuffix}";
+            var collisionIndex = 2;
+            while (_clusters.ContainsKey(clusterId) || _routes.ContainsKey(routeId))
+            {
+                clusterId = $"cluster-{idSuffix}-{collisionIndex}";
+                routeId = $"route-{idSuffix}-{collisionIndex}";
+                collisionIndex++;
+            }
 
-            // 收集所有目标地址（同域名的多个容器）
+            // 收集所有目标地址（同域名的多个目标）；使用 mapping.Id 避免多个本机/自定义目标（ContainerId 为空）键冲突
             var destinations = new List<ProxyDestinationConfig>();
             for (int i = 0; i < mappings.Count; i++)
             {
                 var mapping = mappings[i];
+                var destKey = !string.IsNullOrWhiteSpace(mapping.Id) ? mapping.Id : i.ToString();
                 destinations.Add(new ProxyDestinationConfig
                 {
-                    DestinationId = $"dest-{mapping.ContainerId}",
+                    DestinationId = $"dest-{destKey}",
                     Address = $"{protocol}://{mapping.DestinationAddress}"
                 });
             }
@@ -768,8 +788,6 @@ public class ReverseProxyFactory : IReverseProxyFactory, IProxyConfigProvider, I
             _clusters[clusterId] = ConvertToClusterConfig(cluster);
 
             // 生成路由配置
-            var routeId = $"route-{domain.Replace(".", "-").Replace(":", "-")}";
-            
             // 确保 PathPattern 使用 catch-all 模式以匹配所有子路径
             var pathPattern = pathPrefix;
             if (pathPattern == "/") 

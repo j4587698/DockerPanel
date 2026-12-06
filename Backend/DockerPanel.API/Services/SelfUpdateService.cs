@@ -362,7 +362,7 @@ public class SelfUpdateService : ISelfUpdateService
         return (repository, string.IsNullOrEmpty(tag) ? "latest" : tag);
     }
 
-    private static string BuildDockerRunArguments(ContainerInspectResponse inspect, string targetImage, string containerName)
+    internal static string BuildDockerRunArguments(ContainerInspectResponse inspect, string targetImage, string containerName)
     {
         var sb = new StringBuilder();
 
@@ -426,19 +426,83 @@ public class SelfUpdateService : ISelfUpdateService
             }
         }
 
-        // 3. 数据卷挂载 (Binds)
+        // 3. 额外主机映射 (--add-host)，确保反代宿主机所需的 host.docker.internal 等配置升级后不丢失
+        var extraHosts = inspect.HostConfig?.ExtraHosts?
+            .Where(h => !string.IsNullOrWhiteSpace(h))
+            .Select(h => h.Trim())
+            .ToList() ?? new List<string>();
+
+        if (!isHostNet && !extraHosts.Any(h => h.StartsWith("host.docker.internal:", StringComparison.OrdinalIgnoreCase)))
+        {
+            extraHosts.Add("host.docker.internal:host-gateway");
+        }
+
+        foreach (var host in extraHosts)
+        {
+            var escaped = host.Replace("\"", "\\\"");
+            sb.Append($"--add-host \"{escaped}\" ");
+        }
+
+        // 4. 数据卷挂载 (Binds + Mounts 兜底，兼容 --mount / Compose 长语法卷)
+        var coveredMountDestinations = new HashSet<string>(StringComparer.Ordinal);
         if (inspect.HostConfig?.Binds != null)
         {
             foreach (var bind in inspect.HostConfig.Binds)
             {
                 if (!string.IsNullOrWhiteSpace(bind))
                 {
-                    sb.Append($"-v \"{bind}\" ");
+                    var trimmedBind = bind.Trim();
+                    var escaped = trimmedBind.Replace("\"", "\\\"");
+                    sb.Append($"-v \"{escaped}\" ");
+
+                    var dest = ExtractBindDestination(trimmedBind);
+                    if (!string.IsNullOrEmpty(dest))
+                    {
+                        coveredMountDestinations.Add(NormalizeMountPath(dest));
+                    }
                 }
             }
         }
 
-        // 4. 环境变量
+        if (inspect.Mounts != null)
+        {
+            foreach (var mount in inspect.Mounts)
+            {
+                if (mount == null || string.IsNullOrWhiteSpace(mount.Destination))
+                {
+                    continue;
+                }
+
+                var isVolume = string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase);
+                var isBind = string.Equals(mount.Type, "bind", StringComparison.OrdinalIgnoreCase);
+                if (!isVolume && !isBind)
+                {
+                    continue;
+                }
+
+                var normalizedDest = NormalizeMountPath(mount.Destination);
+                if (coveredMountDestinations.Contains(normalizedDest))
+                {
+                    continue;
+                }
+
+                var source = isVolume
+                    ? (!string.IsNullOrWhiteSpace(mount.Name) ? mount.Name : mount.Source)
+                    : mount.Source;
+
+                if (string.IsNullOrWhiteSpace(source))
+                {
+                    continue;
+                }
+
+                var modeSuffix = mount.RW ? string.Empty : ":ro";
+                var mountSpec = $"{source.Trim()}:{mount.Destination.Trim()}{modeSuffix}".Replace("\"", "\\\"");
+                sb.Append($"-v \"{mountSpec}\" ");
+                coveredMountDestinations.Add(normalizedDest);
+            }
+        }
+
+        // 5. 环境变量
         if (inspect.Config?.Env != null)
         {
             foreach (var env in inspect.Config.Env)
@@ -452,10 +516,33 @@ public class SelfUpdateService : ISelfUpdateService
             }
         }
 
-        // 5. 目标镜像
+        // 6. 目标镜像
         sb.Append(targetImage);
 
         return sb.ToString().Trim();
+    }
+
+    private static string? ExtractBindDestination(string bindSpec)
+    {
+        var parts = bindSpec.Split(':');
+        if (parts.Length < 2) return null;
+
+        // 兼容 Windows 宿主机盘符路径（例如 C:\data:/app/Data:ro）
+        if (parts.Length >= 3 &&
+            parts[0].Length == 1 &&
+            char.IsLetter(parts[0][0]) &&
+            (parts[1].StartsWith('\\') || parts[1].StartsWith('/')))
+        {
+            return parts[2];
+        }
+
+        return parts[1];
+    }
+
+    private static string NormalizeMountPath(string path)
+    {
+        var trimmed = path.Trim();
+        return trimmed.Length > 1 ? trimmed.TrimEnd('/') : trimmed;
     }
 
     private static string GetCurrentApplicationVersion()

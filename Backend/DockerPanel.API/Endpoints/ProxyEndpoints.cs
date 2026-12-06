@@ -178,14 +178,14 @@ namespace DockerPanel.API.Endpoints
             }
         }
 
-        private static async Task<IResult> AddDomainMapping(DomainMapping mapping, IReverseProxyFactory proxyFactory, IAcmeService acmeService, INetworkService networkService, IContainerService containerService, ILocalizationService localization, ILogger<LoggingTag> logger)
+        private static async Task<IResult> AddDomainMapping(DomainMapping mapping, IReverseProxyFactory proxyFactory, IAcmeService acmeService, INetworkService networkService, IContainerService containerService, SniCertificateSelector sniCertificateSelector, ILocalizationService localization, ILogger<LoggingTag> logger)
         {
             try
             {
-                // 确保目标容器加入默认网络（dockerpanel-network）
+                // 确保目标容器加入默认网络（dockerpanel-network），并在 host 网络模式下修正目标地址
                 if (!string.IsNullOrEmpty(mapping.ContainerId))
                 {
-                    await EnsureContainerInDefaultNetworkAsync(mapping.ContainerId, mapping.ContainerName, networkService, containerService, logger);
+                    await PrepareContainerProxyTargetAsync(mapping, networkService, containerService, logger);
                 }
                 // 处理自动申请证书
                 string? certificateId = mapping.CertificateId;
@@ -263,6 +263,9 @@ namespace DockerPanel.API.Endpoints
                 var success = await proxyFactory.AddDomainMappingAsync(mapping);
                 if (success)
                 {
+                    if (!string.IsNullOrWhiteSpace(mapping.Domain))
+                        sniCertificateSelector.ClearCache(mapping.Domain);
+
                     return TypedResults.Ok(new ProxyMappingAddResponse
                     {
                         Message = certificateMessage ?? localization.GetMessage("proxy.domainMappingAddSuccess"),
@@ -293,7 +296,7 @@ namespace DockerPanel.API.Endpoints
             }
         }
 
-        private static async Task<IResult> UpdateDomainMapping(string mappingId, UpdateDomainMappingRequest request, IReverseProxyFactory proxyFactory, IAcmeService acmeService, INetworkService networkService, IContainerService containerService, ILocalizationService localization, ILogger<LoggingTag> logger)
+        private static async Task<IResult> UpdateDomainMapping(string mappingId, UpdateDomainMappingRequest request, IReverseProxyFactory proxyFactory, IAcmeService acmeService, INetworkService networkService, IContainerService containerService, SniCertificateSelector sniCertificateSelector, ILocalizationService localization, ILogger<LoggingTag> logger)
         {
             try
             {
@@ -317,23 +320,27 @@ namespace DockerPanel.API.Endpoints
                 logger.LogInformation("找到映射: {Domain}, 当前状态: {CurrentEnabled}, 新状态: {NewEnabled}",
                     existingMapping.Domain, existingMapping.Enabled, request.Enabled);
 
+                var previousDomain = existingMapping.Domain;
+
                 // 更新字段
                 if (!string.IsNullOrWhiteSpace(request.Domain))
                     existingMapping.Domain = request.Domain.Trim();
-                if (!string.IsNullOrWhiteSpace(request.ContainerId))
+                // 显式传空串（切到本机/自定义目标）必须清空旧 ContainerId；未传（null，如切换启用状态）保持原值
+                if (request.ContainerId != null)
                     existingMapping.ContainerId = request.ContainerId.Trim();
                 if (request.ContainerName != null)
                     existingMapping.ContainerName = request.ContainerName.Trim();
 
-                // 确保目标容器加入默认网络（dockerpanel-network）
-                if (!string.IsNullOrEmpty(existingMapping.ContainerId))
-                {
-                    await EnsureContainerInDefaultNetworkAsync(existingMapping.ContainerId, existingMapping.ContainerName, networkService, containerService, logger);
-                }
                 if (!string.IsNullOrWhiteSpace(request.DestinationAddress))
                     existingMapping.DestinationAddress = request.DestinationAddress.Trim();
                 if (request.ContainerPort.HasValue)
                     existingMapping.ContainerPort = Math.Clamp(request.ContainerPort.Value, 1, 65535);
+
+                // 确保目标容器加入默认网络（dockerpanel-network），并在 host 网络模式下修正目标地址
+                if (!string.IsNullOrEmpty(existingMapping.ContainerId))
+                {
+                    await PrepareContainerProxyTargetAsync(existingMapping, networkService, containerService, logger);
+                }
                 if (request.PathPrefix != null)
                     existingMapping.PathPrefix = string.IsNullOrWhiteSpace(request.PathPrefix) ? "/" : request.PathPrefix.Trim();
                 if (!string.IsNullOrWhiteSpace(request.Protocol))
@@ -415,6 +422,12 @@ namespace DockerPanel.API.Endpoints
                 var success = await proxyFactory.UpdateDomainMappingAsync(existingMapping);
                 if (success)
                 {
+                    if (!string.IsNullOrWhiteSpace(previousDomain))
+                        sniCertificateSelector.ClearCache(previousDomain);
+                    if (!string.IsNullOrWhiteSpace(existingMapping.Domain) &&
+                        !string.Equals(previousDomain, existingMapping.Domain, StringComparison.OrdinalIgnoreCase))
+                        sniCertificateSelector.ClearCache(existingMapping.Domain);
+
                     logger.LogInformation("映射更新成功: {MappingId}", mappingId);
                     return TypedResults.Ok(new MessageResponse { Message = localization.GetMessage("proxy.domainMappingUpdateSuccess") });
                 }
@@ -429,13 +442,18 @@ namespace DockerPanel.API.Endpoints
             }
         }
 
-        private static async Task<IResult> RemoveDomainMapping(string mappingId, IReverseProxyFactory proxyFactory, ILocalizationService localization, ILogger<LoggingTag> logger)
+        private static async Task<IResult> RemoveDomainMapping(string mappingId, IReverseProxyFactory proxyFactory, SniCertificateSelector sniCertificateSelector, ILocalizationService localization, ILogger<LoggingTag> logger)
         {
             try
             {
+                var existing = (await proxyFactory.GetAllDomainMappingsAsync()).FirstOrDefault(m => m.Id == mappingId);
                 var success = await proxyFactory.RemoveDomainMappingAsync(mappingId);
                 if (success)
+                {
+                    if (!string.IsNullOrWhiteSpace(existing?.Domain))
+                        sniCertificateSelector.ClearCache(existing.Domain);
                     return TypedResults.Ok(new MessageResponse { Message = localization.GetMessage("proxy.domainMappingDeleteSuccess") });
+                }
                 return TypedResults.NotFound(new ApiErrorResponse { Error = localization.GetMessage("proxy.domainMappingNotFound") });
             }
             catch (Exception ex)
@@ -445,13 +463,20 @@ namespace DockerPanel.API.Endpoints
             }
         }
 
-        private static async Task<IResult> UpdateMappingCertificate(string mappingId, UpdateCertificateRequest request, IReverseProxyFactory proxyFactory, ILocalizationService localization, ILogger<LoggingTag> logger)
+        private static async Task<IResult> UpdateMappingCertificate(string mappingId, UpdateCertificateRequest request, IReverseProxyFactory proxyFactory, SniCertificateSelector sniCertificateSelector, ILocalizationService localization, ILogger<LoggingTag> logger)
         {
             try
             {
+                var existing = (await proxyFactory.GetAllDomainMappingsAsync()).FirstOrDefault(m => m.Id == mappingId);
                 var success = await proxyFactory.UpdateDomainMappingCertificateAsync(mappingId, request.CertificateId);
                 if (success)
+                {
+                    if (!string.IsNullOrWhiteSpace(existing?.Domain))
+                        sniCertificateSelector.ClearCache(existing.Domain);
+                    else
+                        sniCertificateSelector.ClearCache();
                     return TypedResults.Ok(new MessageResponse { Message = localization.GetMessage("proxy.certificateBindingUpdated") });
+                }
                 return TypedResults.NotFound(new ApiErrorResponse { Error = localization.GetMessage("proxy.domainMappingNotFound") });
             }
             catch (Exception ex)
@@ -486,32 +511,85 @@ namespace DockerPanel.API.Endpoints
             }
         }
 
-        private static async Task EnsureContainerInDefaultNetworkAsync(
-            string containerId,
-            string? containerName,
+        internal static string NormalizeHostNetworkDestinationAddress(
+            string? destinationAddress,
+            int containerPort,
+            params string?[] containerNames)
+        {
+            var trimmed = destinationAddress?.Trim() ?? string.Empty;
+            var effectivePort = containerPort is >= 1 and <= 65535 ? containerPort : 0;
+
+            if (!string.IsNullOrEmpty(trimmed))
+            {
+                var colonIdx = trimmed.LastIndexOf(':');
+                if (colonIdx > 0 &&
+                    int.TryParse(trimmed[(colonIdx + 1)..], out var parsedPort) &&
+                    parsedPort is >= 1 and <= 65535 &&
+                    effectivePort == 0)
+                {
+                    effectivePort = parsedPort;
+                }
+
+                var hostPart = colonIdx > 0 ? trimmed[..colonIdx] : trimmed;
+                var matchesContainerName = containerNames.Any(name =>
+                {
+                    var normalized = name?.Trim().TrimStart('/');
+                    return !string.IsNullOrEmpty(normalized) &&
+                           string.Equals(hostPart, normalized, StringComparison.OrdinalIgnoreCase);
+                });
+
+                if (!matchesContainerName)
+                {
+                    return trimmed;
+                }
+            }
+
+            return $"host.docker.internal:{(effectivePort > 0 ? effectivePort : 80)}";
+        }
+
+        private static async Task PrepareContainerProxyTargetAsync(
+            DomainMapping mapping,
             INetworkService networkService,
             IContainerService containerService,
             ILogger<LoggingTag> logger)
         {
             try
             {
-                var container = await containerService.GetContainerAsync(containerId);
-                if (container == null || string.Equals(container.HostConfig?.NetworkMode, "host", StringComparison.OrdinalIgnoreCase))
+                var container = await containerService.GetContainerAsync(mapping.ContainerId, "local");
+                if (container == null)
                 {
+                    return;
+                }
+
+                if (string.Equals(container.HostConfig?.NetworkMode, "host", StringComparison.OrdinalIgnoreCase))
+                {
+                    var normalizedAddress = NormalizeHostNetworkDestinationAddress(
+                        mapping.DestinationAddress,
+                        mapping.ContainerPort,
+                        container.Name,
+                        mapping.ContainerName);
+
+                    if (!string.Equals(mapping.DestinationAddress, normalizedAddress, StringComparison.Ordinal))
+                    {
+                        logger.LogInformation(
+                            "目标容器 {ContainerName} ({ContainerId}) 使用 host 网络，已将代理目标地址从 {OldAddress} 修正为 {NewAddress}",
+                            container.Name ?? mapping.ContainerName, mapping.ContainerId, mapping.DestinationAddress, normalizedAddress);
+                        mapping.DestinationAddress = normalizedAddress;
+                    }
                     return;
                 }
 
                 var defaultNetwork = await networkService.EnsureDefaultNetworkAsync();
                 var networkDetail = await networkService.GetNetworkAsync(defaultNetwork.Id);
-                var isConnected = networkDetail?.Containers?.Any(c => c.Id == containerId || c.Id.StartsWith(containerId) || containerId.StartsWith(c.Id)) ?? false;
+                var isConnected = networkDetail?.Containers?.Any(c => c.Id == mapping.ContainerId || c.Id.StartsWith(mapping.ContainerId) || mapping.ContainerId.StartsWith(c.Id)) ?? false;
 
                 if (!isConnected)
                 {
-                    var name = !string.IsNullOrEmpty(containerName) ? containerName : container.Name;
+                    var name = !string.IsNullOrEmpty(mapping.ContainerName) ? mapping.ContainerName : container.Name;
                     var aliases = new List<string>();
                     if (!string.IsNullOrEmpty(name)) aliases.Add(name);
 
-                    var success = await networkService.ConnectContainerToNetworkAsync(defaultNetwork.Id, containerId, new NetworkConfig
+                    var success = await networkService.ConnectContainerToNetworkAsync(defaultNetwork.Id, mapping.ContainerId, new NetworkConfig
                     {
                         Aliases = aliases
                     });
@@ -519,13 +597,13 @@ namespace DockerPanel.API.Endpoints
                     if (success)
                     {
                         logger.LogInformation("已自动将代理目标容器 {ContainerName} ({ContainerId}) 加入网络 {NetworkName}",
-                            name, containerId, defaultNetwork.Name);
+                            name, mapping.ContainerId, defaultNetwork.Name);
                     }
                 }
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "确保代理目标容器加入默认网络时发生异常: {ContainerId}", containerId);
+                logger.LogWarning(ex, "准备代理目标容器网络配置时发生异常: {ContainerId}", mapping.ContainerId);
             }
         }
     }

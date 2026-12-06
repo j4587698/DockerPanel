@@ -158,6 +158,13 @@ public class ContainerService : IContainerService
             }
         }
 
+        var resolvedNetworkMode = primaryNetwork ?? container.HostConfig?.NetworkMode ?? "bridge";
+        if (string.Equals(resolvedNetworkMode, "host", StringComparison.OrdinalIgnoreCase))
+        {
+            // Docker 禁止 host 网络模式传入自定义 Hostname
+            inheritedHostname = null;
+        }
+
         // 构建创建请求。
         // 原则：原容器有的运行时配置必须全部带过去，漏一项就是重建后静默丢配置。
         var createRequest = new CreateContainerRequest
@@ -168,7 +175,7 @@ public class ContainerService : IContainerService
             Command = container.Command,
             WorkingDir = container.WorkingDir,
             Hostname = inheritedHostname,
-            NetworkMode = primaryNetwork ?? container.HostConfig?.NetworkMode ?? "bridge",
+            NetworkMode = resolvedNetworkMode,
             Labels = container.Labels,
             User = container.User,
             Tty = container.Tty,
